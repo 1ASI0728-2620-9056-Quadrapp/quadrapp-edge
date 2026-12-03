@@ -7,6 +7,7 @@ heartbeat, outbox purge) that connect the edge to the Quadrapp backend.
 Usage::
 
     python app.py                                        # run the edge on EDGE_PORT
+    gunicorn -w 1 --threads 8 -b 0.0.0.0:5000 'app:create_running_app()'   # as in the Dockerfile
     flask --app app import-seed ../backend/tools/out/seed-output.json
     flask --app app register-device demo-ss-n1-01 SPACE_SENSOR
 """
@@ -27,6 +28,7 @@ from parking_sensing.application.services import (
 )
 from parking_sensing.domain.services import SpaceDetectionPolicy
 from parking_sensing.infrastructure.quadrapp_http_publisher import QuadrappHttpPublisher
+from parking_sensing.infrastructure.quadrapp_mqtt_publisher import QuadrappMqttPublisher
 from parking_sensing.interfaces.services import create_parking_sensing_api
 from shared.infrastructure.config import Config, save_dotenv_value
 from shared.infrastructure.database import db, init_db
@@ -36,8 +38,17 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(thr
 logger = logging.getLogger("quadrapp.edge")
 
 
-def create_publisher() -> QuadrappHttpPublisher:
-    return QuadrappHttpPublisher(Config.API_URL, Config.GATEWAY_HARDWARE_ID, Config.GATEWAY_KEY, Config.API_TIMEOUT_S)
+def create_publisher() -> QuadrappMqttPublisher | QuadrappHttpPublisher:
+    """The publisher of EDGE_TRANSPORT; it opens no connection until the first reading."""
+    if Config.TRANSPORT == "http":
+        return QuadrappHttpPublisher(Config.API_URL, Config.GATEWAY_HARDWARE_ID, Config.GATEWAY_KEY,
+                                     Config.API_TIMEOUT_S)
+    return QuadrappMqttPublisher(Config.MQTT_HOST, Config.MQTT_PORT, Config.TENANT_ID, Config.GATEWAY_HARDWARE_ID,
+                                 Config.MQTT_USERNAME, Config.MQTT_PASSWORD, Config.MQTT_TLS, Config.MQTT_TIMEOUT_S)
+
+
+def publish_target(publisher) -> str | None:
+    return getattr(publisher, "target", None) if publisher is not None else None
 
 
 class OutboxPublisherTask:
@@ -50,7 +61,8 @@ class OutboxPublisherTask:
     def __call__(self) -> float:
         result = self.publication.drain()
         if result.published:
-            logger.info("Published %d reading(s) to %s", result.published, Config.API_URL)
+            logger.info("Published %d reading(s) to %s", result.published,
+                        publish_target(self.publication.publisher))
         if result.error is None:
             self.backoff_s = Config.PUBLISH_INTERVAL_S
             return Config.PUBLISH_INTERVAL_S
@@ -116,7 +128,8 @@ def create_app(publisher=None, start_workers: bool = True, database_path: str | 
         return {
             "status": "ok",
             "gateway": Config.GATEWAY_HARDWARE_ID,
-            "backend": Config.API_URL,
+            "transport": Config.TRANSPORT,
+            "backend": publish_target(publisher),
             "publishEnabled": publisher is not None,
             "backendConnected": bool(getattr(publisher, "connected", False)),
         }, 200
@@ -158,13 +171,28 @@ def create_app(publisher=None, start_workers: bool = True, database_path: str | 
 
 def start(app: Flask) -> None:
     edge = app.extensions["quadrapp_edge"]
-    if Config.PUBLISH_ENABLED and not Config.GATEWAY_KEY:
+    if Config.PUBLISH_ENABLED and Config.TRANSPORT == "http" and not Config.GATEWAY_KEY:
         logger.warning("QUADRAPP_GATEWAY_KEY is empty: the backend will refuse the readings. "
                        "Run 'flask --app app import-seed <seed-output.json>' first.")
+    if Config.PUBLISH_ENABLED and Config.TRANSPORT == "mqtt" and not Config.MQTT_PASSWORD:
+        logger.warning("QUADRAPP_MQTT_PASSWORD is empty: a broker without anonymous access will refuse "
+                       "the gateway. Create its credential with deploy/scripts/add-gateway.sh of the backend.")
     for worker in edge["workers"]:
         worker.start()
-    logger.info("Edge gateway %s (tenant %s) ready; publishing to %s: %s", Config.GATEWAY_HARDWARE_ID,
-                Config.TENANT_ID, Config.API_URL, "ENABLED" if edge["publication"].publisher else "DISABLED")
+    publisher = edge["publication"].publisher
+    logger.info("Edge gateway %s (tenant %s) ready; publishing over %s to %s: %s", Config.GATEWAY_HARDWARE_ID,
+                Config.TENANT_ID, Config.TRANSPORT, publish_target(publisher),
+                "ENABLED" if publisher else "DISABLED")
+
+
+def create_running_app() -> Flask:
+    """WSGI entry point (gunicorn): the app with its background workers started.
+
+    Run it with a single worker process, or each process would publish the outbox.
+    """
+    app = create_app()
+    start(app)
+    return app
 
 
 if __name__ == "__main__":

@@ -4,16 +4,20 @@ Every value is read once from the environment (or from a ``.env`` file in the
 working directory) with development-friendly defaults, so a change requires a
 restart: the configuration of a gateway is fixed when it is provisioned.
 
-Three credentials exist and must never be confused:
+Four credentials exist and must never be confused:
 
 * ``EDGE_DEVICE_API_KEY``: the key a sensor node (the ESP32 in Wokwi) presents
   to **this** edge on the local network. It never leaves the edge.
 * ``EDGE_ADMIN_API_KEY``: the key an operator uses for the management endpoints
   of the edge (device registry, outbox status).
+* ``QUADRAPP_MQTT_PASSWORD``: the password of this gateway on the backend's
+  MQTT broker, created by ``deploy/scripts/add-gateway.sh`` (transport ``mqtt``).
 * ``QUADRAPP_GATEWAY_KEY``: the key this gateway presents to the Quadrapp
-  backend, issued by ``POST /api/v1/devices/{id}/gateway-keys``.
+  backend over HTTP, issued by ``POST /api/v1/devices/{id}/gateway-keys``
+  (transport ``http``).
 """
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -38,6 +42,10 @@ def save_dotenv_value(path: Path, name: str, value: str) -> None:
 
 
 _load_dotenv(Path.cwd() / ".env")
+
+#: A tenant or gateway id becomes an MQTT topic level and part of the broker username.
+_TOPIC_LEVEL = re.compile(r"[A-Za-z0-9_-]{1,64}")
+TRANSPORTS = ("mqtt", "http")
 
 
 def _env(name: str, default: str) -> str:
@@ -67,6 +75,20 @@ class Config:
     GATEWAY_HARDWARE_ID = _env("QUADRAPP_GATEWAY_HARDWARE_ID", "demo-gw-01")
 
     # --- Quadrapp backend ------------------------------------------------------
+    #: How readings reach the backend: ``mqtt`` (its broker) or ``http`` (its REST API).
+    TRANSPORT = _env("EDGE_TRANSPORT", "mqtt").lower()
+
+    # MQTT transport: the credential of deploy/scripts/add-gateway.sh in quadrapp-backend.
+    MQTT_HOST = _env("QUADRAPP_MQTT_HOST", "localhost")
+    MQTT_PORT = _env_int("QUADRAPP_MQTT_PORT", 8883)
+    #: Defaults to the name add-gateway.sh gives the gateway: gw-<tenantId>-<gatewayId>.
+    MQTT_USERNAME = _env("QUADRAPP_MQTT_USERNAME", f"gw-{TENANT_ID}-{GATEWAY_HARDWARE_ID}")
+    MQTT_PASSWORD = os.environ.get("QUADRAPP_MQTT_PASSWORD", "").strip()
+    MQTT_TLS = _env_bool("QUADRAPP_MQTT_TLS", True)
+    #: Seconds to wait for the broker's PUBACK of one reading.
+    MQTT_TIMEOUT_S = _env_float("QUADRAPP_MQTT_TIMEOUT_S", 5.0)
+
+    # HTTP transport.
     API_URL = _env("QUADRAPP_API_URL", "http://localhost:8080")
     GATEWAY_KEY = os.environ.get("QUADRAPP_GATEWAY_KEY", "").strip()
     #: Seconds to wait for the backend to answer one reading.
@@ -112,8 +134,17 @@ class Config:
             raise ValueError("QUADRAPP_TENANT_ID must be a positive integer.")
         if not cls.GATEWAY_HARDWARE_ID:
             raise ValueError("QUADRAPP_GATEWAY_HARDWARE_ID is required.")
-        url = urlparse(cls.API_URL)
-        if url.scheme not in ("http", "https") or not url.hostname:
-            raise ValueError(f"QUADRAPP_API_URL must be http://host:port or https://host, got {cls.API_URL!r}.")
+        if cls.TRANSPORT not in TRANSPORTS:
+            raise ValueError(f"EDGE_TRANSPORT must be mqtt or http, got {cls.TRANSPORT!r}.")
+        if cls.TRANSPORT == "mqtt":
+            if not _TOPIC_LEVEL.fullmatch(cls.GATEWAY_HARDWARE_ID):
+                raise ValueError("QUADRAPP_GATEWAY_HARDWARE_ID must have 1 to 64 letters, digits, '-' or '_' "
+                                 f"to be an MQTT topic level, got {cls.GATEWAY_HARDWARE_ID!r}.")
+            if not 0 < cls.MQTT_PORT < 65536:
+                raise ValueError(f"QUADRAPP_MQTT_PORT must be a TCP port, got {cls.MQTT_PORT}.")
+        else:
+            url = urlparse(cls.API_URL)
+            if url.scheme not in ("http", "https") or not url.hostname:
+                raise ValueError(f"QUADRAPP_API_URL must be http://host:port or https://host, got {cls.API_URL!r}.")
         if cls.CONFIRMATION_DELAY_S <= 0 or cls.STATE_REFRESH_INTERVAL_S <= cls.CONFIRMATION_DELAY_S:
             raise ValueError("EDGE_STATE_REFRESH_INTERVAL_S must be greater than EDGE_CONFIRMATION_DELAY_S > 0.")
