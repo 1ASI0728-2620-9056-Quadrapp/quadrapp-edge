@@ -10,3 +10,4 @@ __pycache__
 .idea
 tests
 tools
+!tools/node_emulator.py
