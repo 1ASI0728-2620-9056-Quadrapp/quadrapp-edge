@@ -1,61 +1,26 @@
 """Anti-corruption layer towards the Quadrapp backend: the gateway HTTP contract.
 
-It is the only component of the edge that knows the wire format the backend
-reads in ``SensorReadingTranslator``:
+The alternative transport to MQTT (``EDGE_TRANSPORT=http``):
 
 * ``POST {QUADRAPP_API_URL}/api/v1/gateway-readings``;
 * headers ``X-Gateway-Id`` (hardware id) and ``X-Gateway-Key``;
-* one JSON object per request with ``eventId``, ``sensorId``, ``kind``,
-  ``state`` | ``direction``, ``ts`` (ISO-8601 UTC with milliseconds and ``Z``),
-  and the optional ``battery`` and ``rssi``.
+* one JSON object per request: the payload of ``quadrapp_wire_format``.
 
 Sending a reading twice is safe: the backend drops a repeated ``eventId``.
 """
 import logging
-from dataclasses import dataclass
-from datetime import datetime, timezone
 
 import requests
 
 from parking_sensing.domain.entities import SensorReading
+from parking_sensing.infrastructure.quadrapp_wire_format import PublishResult, format_instant, to_wire_payload
+
+__all__ = ["PublishResult", "QuadrappHttpPublisher", "format_instant", "to_wire_payload"]
 
 logger = logging.getLogger(__name__)
 
 #: The backend will never accept this reading, so it must not be sent again.
 _REJECTED_STATUSES = (400, 413, 415, 422)
-
-
-def format_instant(moment: datetime) -> str:
-    """ISO-8601 in UTC with milliseconds and a trailing Z, e.g. 2026-10-09T13:05:12.200Z."""
-    utc = moment.astimezone(timezone.utc)
-    return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
-
-
-def to_wire_payload(reading: SensorReading) -> dict:
-    payload = {
-        "eventId": reading.event_id,
-        "sensorId": reading.sensor_id,
-        "kind": reading.kind.value,
-        "ts": format_instant(reading.reading_at),
-    }
-    if reading.state is not None:
-        payload["state"] = reading.state.value
-    if reading.direction is not None:
-        payload["direction"] = reading.direction.value
-    if reading.battery is not None:
-        payload["battery"] = reading.battery
-    if reading.rssi is not None:
-        payload["rssi"] = reading.rssi
-    return payload
-
-
-@dataclass(frozen=True)
-class PublishResult:
-    """Outcome of one delivery: acknowledged, rejected for good, or to be retried (neither)."""
-
-    acknowledged: bool
-    error: str | None = None
-    rejected: bool = False
 
 
 class QuadrappHttpPublisher:
@@ -64,6 +29,8 @@ class QuadrappHttpPublisher:
     def __init__(self, api_url: str, gateway_hardware_id: str, gateway_key: str, timeout_s: float,
                  session: requests.Session | None = None):
         self.url = f"{api_url.rstrip('/')}/api/v1/gateway-readings"
+        #: Where the readings go, for logs and /health.
+        self.target = self.url
         self.timeout_s = timeout_s
         self._session = session or requests.Session()
         self._headers = {"X-Gateway-Id": gateway_hardware_id, "X-Gateway-Key": gateway_key}
